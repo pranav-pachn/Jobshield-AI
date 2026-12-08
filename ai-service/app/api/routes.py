@@ -1,19 +1,38 @@
+import logging
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import List, Dict, Optional
 
 from services.scam_detection import detect_scam_async
-from services.rag_retrieval import embed_query, retrieve_chunks, format_context
+from services.rag_retrieval import (
+    embed_query,
+    retrieve_chunks,
+    format_context,
+    EmbeddingProviderUnavailableError,
+    VectorStoreUnavailableError,
+)
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 import os
 import time
 import asyncio
 from fastapi import BackgroundTasks, Response, status, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from app.schemas.agent_contracts import InvestigationInput
 from app.orchestrator.investigation_orchestrator import orchestrate_investigation_stream
+
+
+def _service_unavailable_response(reason: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "status": "unavailable",
+            "reason": reason,
+            "message": message,
+        },
+    )
 
 MAX_ACTIVE = int(os.environ.get("INVESTIGATION_MAX_ACTIVE", 1))
 MAX_QUEUED = int(os.environ.get("INVESTIGATION_MAX_QUEUED", 30))
@@ -153,8 +172,23 @@ async def search_threats(request: ThreatSearchRequest):
             context=context,
             chunks=chunks
         )
+    except EmbeddingProviderUnavailableError as e:
+        logger.warning("Threat search unavailable (embedding provider): %s", e.reason)
+        return _service_unavailable_response(
+            "EMBEDDING_PROVIDER_UNAVAILABLE",
+            "Threat intelligence search is temporarily unavailable.",
+        )
+    except VectorStoreUnavailableError as e:
+        logger.warning("Threat search unavailable (vector DB): %s", e.reason)
+        return _service_unavailable_response(
+            "VECTOR_DB_UNAVAILABLE",
+            "Threat intelligence store is temporarily unavailable.",
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Search failed: {str(e)}")
+        logger.error("Threat search failed: %s", e)
+        raise HTTPException(status_code=500, detail="Internal error during threat intelligence search.")
 
 class EmbedRequest(BaseModel):
     text: str
@@ -175,8 +209,17 @@ async def get_embedding(request: EmbedRequest):
     try:
         embedding = embed_query(request.text)
         return EmbedResponse(embedding=embedding)
+    except EmbeddingProviderUnavailableError as e:
+        logger.warning("Embedding endpoint unavailable: %s", e.reason)
+        return _service_unavailable_response(
+            "EMBEDDING_PROVIDER_UNAVAILABLE",
+            "Embedding service is temporarily unavailable.",
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Embedding failed: {str(e)}")
+        logger.error("Embedding generation failed: %s", e)
+        raise HTTPException(status_code=500, detail="Internal error during embedding generation.")
 
 class KnowledgeCheckRequest(BaseModel):
     text: str
@@ -241,9 +284,23 @@ async def check_duplicate_knowledge(request: KnowledgeCheckRequest):
             confidence=highest_conf,
             duplicates=duplicates
         )
+    except EmbeddingProviderUnavailableError as e:
+        logger.warning("Duplicate check unavailable (embedding provider): %s", e.reason)
+        return _service_unavailable_response(
+            "EMBEDDING_PROVIDER_UNAVAILABLE",
+            "Duplicate knowledge check is temporarily unavailable.",
+        )
+    except VectorStoreUnavailableError as e:
+        logger.warning("Duplicate check unavailable (vector DB): %s", e.reason)
+        return _service_unavailable_response(
+            "VECTOR_DB_UNAVAILABLE",
+            "Threat intelligence store is temporarily unavailable.",
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"Duplicate check failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Duplicate check failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Duplicate check failed.")
 
 class ConflictCheckResponse(BaseModel):
     hasConflict: bool
@@ -317,9 +374,23 @@ async def check_conflict_knowledge(request: KnowledgeCheckRequest):
             confidence=highest_conf,
             conflicts=conflicts
         )
+    except EmbeddingProviderUnavailableError as e:
+        logger.warning("Conflict check unavailable (embedding provider): %s", e.reason)
+        return _service_unavailable_response(
+            "EMBEDDING_PROVIDER_UNAVAILABLE",
+            "Conflict knowledge check is temporarily unavailable.",
+        )
+    except VectorStoreUnavailableError as e:
+        logger.warning("Conflict check unavailable (vector DB): %s", e.reason)
+        return _service_unavailable_response(
+            "VECTOR_DB_UNAVAILABLE",
+            "Threat intelligence store is temporarily unavailable.",
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"Conflict check failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Conflict check failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Conflict check failed.")
 
 from app.schemas.agent_contracts import InvestigationInput
 from app.schemas.investigation_trace import InvestigationTrace

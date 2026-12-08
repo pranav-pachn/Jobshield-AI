@@ -2,7 +2,10 @@ import importlib.util
 import os
 import logging
 from typing import Any, Dict, List, Tuple
+from dotenv import load_dotenv
 from fastapi import FastAPI, status
+
+load_dotenv()
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -180,7 +183,7 @@ async def shutdown_event():
     await shutdown_telemetry_worker()
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {
         "status": "running",

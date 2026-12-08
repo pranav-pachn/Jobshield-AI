@@ -139,3 +139,11 @@ def test_health_ready_distinguishes_degraded_from_full_readiness(monkeypatch):
     assert body["ready"] is True
     assert body["degraded"] is True
     assert "vector_db_not_configured" in body["reasons"]
+
+
+def test_root_accepts_head_for_render_health_checks():
+    with TestClient(main_module.app) as client:
+        res_get = client.get("/")
+        res_head = client.head("/")
+    assert res_get.status_code == 200
+    assert res_head.status_code == 200

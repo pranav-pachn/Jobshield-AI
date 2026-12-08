@@ -28,6 +28,34 @@ EMBEDDING_PROVIDER = os.getenv('EMBEDDING_PROVIDER', 'huggingface').strip().lowe
 HF_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 HF_DEFAULT_ENDPOINT = f"https://router.huggingface.co/hf-inference/models/{HF_MODEL_NAME}"
 HF_EMBEDDING_URL = os.getenv('HF_EMBEDDING_URL', HF_DEFAULT_ENDPOINT).strip()
+COMPATIBLE_MINILM_MODELS = {
+    "sentence-transformers/all-minilm-l6-v2",
+    "all-minilm-l6-v2",
+    "xenova/all-minilm-l6-v2",
+}
+
+
+class EmbeddingProviderUnavailableError(RuntimeError):
+    """Raised when configured embedding provider(s) cannot produce valid 384-dim vectors."""
+
+    def __init__(
+        self,
+        message: str = "Embedding service is temporarily unavailable.",
+        reason: str = "EMBEDDING_PROVIDER_UNAVAILABLE",
+        status_code: int = 503,
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.status_code = status_code
+
+
+class VectorStoreUnavailableError(ValueError):
+    """Raised when MongoDB Atlas Vector Search cannot be reached or is unconfigured."""
+
+    def __init__(self, message: str = "MongoDB not initialized. Cannot retrieve chunks."):
+        super().__init__(message)
+        self.reason = "VECTOR_DB_UNAVAILABLE"
+        self.status_code = 503
 
 # Lazy initialization for MongoDB client and local model
 _client = None
@@ -100,16 +128,18 @@ def _validate_and_normalize_vector(vec: Any, expected_dim: int = 384) -> List[fl
     return clean_vec
 
 def _parse_hf_response(data: Any, expected_dim: int = 384) -> List[float]:
-    """Parses various Hugging Face inference response shapes into a pooled, normalized 1D vector."""
+    """Parses Hugging Face or compatible embedding responses into a pooled, normalized 1D vector."""
     if isinstance(data, dict):
         if "error" in data:
             raise RuntimeError(f"Hugging Face Inference API error: {data['error']}")
+        if "embedding" in data and isinstance(data["embedding"], list):
+            return _validate_and_normalize_vector(data["embedding"], expected_dim)
         # OpenAI-compatible router format
         if "data" in data and isinstance(data["data"], list) and len(data["data"]) > 0:
             item = data["data"][0]
             if isinstance(item, dict) and "embedding" in item:
                 return _validate_and_normalize_vector(item["embedding"], expected_dim)
-        raise ValueError(f"Unexpected dictionary response from Hugging Face API: {list(data.keys())}")
+        raise ValueError(f"Unexpected dictionary response from embedding API: {list(data.keys())}")
         
     if not isinstance(data, list) or len(data) == 0:
         raise ValueError(f"Invalid or empty response format from Hugging Face API: {type(data).__name__}")
@@ -135,44 +165,24 @@ def _parse_hf_response(data: Any, expected_dim: int = 384) -> List[float]:
             
     raise ValueError(f"Unrecognized embedding response structure with length {len(data)}")
 
-def embed_query_huggingface(
-    query: str,
-    token: Optional[str] = None,
-    endpoint_url: Optional[str] = None,
-    timeout_seconds: Optional[float] = None,
-    max_retries: Optional[int] = None,
-    client: Optional[httpx.Client] = None
+def _post_remote_embedding(
+    *,
+    provider_label: str,
+    url: str,
+    headers: Dict[str, str],
+    payload: Dict[str, Any],
+    timeout_seconds: float,
+    max_retries: int,
+    client: Optional[httpx.Client] = None,
 ) -> List[float]:
-    """
-    Generates a 384-dimensional embedding using Hugging Face Serverless Inference API
-    for sentence-transformers/all-MiniLM-L6-v2.
-    Implements explicit connect/read timeouts, Retry-After awareness, and bounded retries.
-    """
-    hf_token = token or _get_hf_token()
-    url = endpoint_url or HF_EMBEDDING_URL
-    read_timeout = timeout_seconds if timeout_seconds is not None else float(os.getenv("HF_EMBEDDING_TIMEOUT", "15.0"))
-    retries = max_retries if max_retries is not None else int(os.getenv("HF_EMBEDDING_MAX_RETRIES", "2"))
-    retries = max(1, retries)
-    
-    headers = {
-        "Authorization": f"Bearer {hf_token}",
-        "Content-Type": "application/json",
-        "User-Agent": "JobShield-AI-Service/0.2.0"
-    }
-    payload = {
-        "inputs": query,
-        "options": {
-            "wait_for_model": True,
-            "use_cache": True
-        }
-    }
-    
-    timeout_cfg = httpx.Timeout(connect=5.0, read=read_timeout, write=5.0, pool=5.0)
+    """Shared HTTP embedding client with explicit timeouts, status logging, Retry-After handling, and bounded retries."""
+    retries = max(1, max_retries)
+    timeout_cfg = httpx.Timeout(connect=5.0, read=timeout_seconds, write=5.0, pool=5.0)
     should_close_client = False
     if client is None:
         client = httpx.Client(timeout=timeout_cfg)
         should_close_client = True
-        
+
     last_exception: Optional[Exception] = None
     try:
         for attempt in range(1, retries + 1):
@@ -181,8 +191,9 @@ def embed_query_huggingface(
                 resp = client.post(url, headers=headers, json=payload)
                 log_memory("after_hf_request")
                 logger.info(
-                    "HF inference status=%s attempt=%d/%d",
+                    "HF inference status=%s provider=%s attempt=%d/%d",
                     resp.status_code,
+                    provider_label,
                     attempt,
                     retries,
                 )
@@ -190,39 +201,44 @@ def embed_query_huggingface(
                 raw_body = str(getattr(resp, "text", "") or "").strip()[:500]
                 if resp.status_code >= 400:
                     logger.error(
-                        "HF inference failed: status=%s body=%s",
+                        "HF inference failed: status=%s body=%s provider=%s",
                         resp.status_code,
                         raw_body,
+                        provider_label,
                     )
 
-                # Success
                 if resp.status_code == 200:
                     try:
                         data = resp.json()
                     except Exception as parse_err:
-                        raise ValueError(f"Failed to parse Hugging Face response as JSON: {parse_err}") from parse_err
+                        raise ValueError(
+                            f"Failed to parse {provider_label} response as JSON: {parse_err}"
+                        ) from parse_err
                     return _parse_hf_response(data, expected_dim=384)
-                    
-                # Permanent auth or billing failure: fail fast without retry
+
+                # Permanent auth or billing failures: fail fast without retrying
                 if resp.status_code in (401, 403):
-                    err_msg = f"Hugging Face authentication failed (HTTP {resp.status_code}): {raw_body[:300]}. Please verify HF_TOKEN."
-                    raise RuntimeError(err_msg)
+                    raise EmbeddingProviderUnavailableError(
+                        f"{provider_label} authentication failed (HTTP {resp.status_code}): {raw_body[:300]}. Please verify HF_TOKEN.",
+                        reason="EMBEDDING_AUTH_FAILED",
+                    )
 
                 if resp.status_code == 402:
-                    err_msg = f"Hugging Face inference billing/credits required (HTTP 402): {raw_body[:300]}"
-                    raise RuntimeError(err_msg)
-                    
-                # Bad request: fail fast
+                    raise EmbeddingProviderUnavailableError(
+                        f"{provider_label} inference billing/credits required (HTTP 402): {raw_body[:300]}",
+                        reason="EMBEDDING_BILLING_REQUIRED",
+                    )
+
                 if resp.status_code == 400:
-                    err_msg = f"Hugging Face bad request (HTTP 400): {raw_body[:300]}"
-                    raise ValueError(err_msg)
-                    
-                # Transient rate limit (429) or model loading (503) or gateway errors (500, 502, 504)
+                    raise ValueError(f"{provider_label} bad request (HTTP 400): {raw_body[:300]}")
+
+                # Transient rate limit (429), model loading (503), or gateway errors (500, 502, 504)
                 if resp.status_code in (429, 500, 502, 503, 504):
                     retry_after = _parse_retry_after_seconds(resp)
                     if retry_after is not None and retry_after > 15.0:
-                        raise RuntimeError(
-                            f"Hugging Face rate limit reset too long ({retry_after:.1f}s) on HTTP {resp.status_code}: {raw_body[:300]}"
+                        raise EmbeddingProviderUnavailableError(
+                            f"{provider_label} rate limit reset too long ({retry_after:.1f}s) on HTTP {resp.status_code}: {raw_body[:300]}",
+                            reason="EMBEDDING_RATE_LIMITED",
                         )
 
                     backoff = 0.5 * (2 ** (attempt - 1))
@@ -235,53 +251,162 @@ def embed_query_huggingface(
                             backoff = max(backoff, min(est_time, 10.0))
                     except Exception:
                         pass
-                        
+
                     logger.warning(
-                        f"Hugging Face inference attempt {attempt}/{retries} returned HTTP {resp.status_code}. "
+                        f"{provider_label} inference attempt {attempt}/{retries} returned HTTP {resp.status_code}. "
                         f"Retrying in {backoff:.2f}s..."
                     )
                     if attempt < retries:
                         time.sleep(backoff)
                         continue
-                    else:
-                        raise RuntimeError(
-                            f"Hugging Face inference failed after {retries} attempts with HTTP {resp.status_code}: {raw_body[:300]}"
-                        )
-                        
-                # Any other unexpected HTTP status
-                raise RuntimeError(
-                    f"Hugging Face inference returned unexpected HTTP {resp.status_code}: {raw_body[:300]}"
+                    reason = "EMBEDDING_RATE_LIMITED" if resp.status_code == 429 else "EMBEDDING_PROVIDER_UNAVAILABLE"
+                    raise EmbeddingProviderUnavailableError(
+                        f"{provider_label} inference failed after {retries} attempts with HTTP {resp.status_code}: {raw_body[:300]}",
+                        reason=reason,
+                    )
+
+                raise EmbeddingProviderUnavailableError(
+                    f"{provider_label} inference returned unexpected HTTP {resp.status_code}: {raw_body[:300]}"
                 )
-                
+
             except (httpx.TimeoutException, httpx.ConnectError) as net_err:
                 last_exception = net_err
                 backoff = 0.5 * (2 ** (attempt - 1))
                 logger.warning(
-                    f"Hugging Face inference network error on attempt {attempt}/{retries}: {net_err}. "
+                    f"{provider_label} inference network error on attempt {attempt}/{retries}: {net_err}. "
                     f"Retrying in {backoff:.2f}s..."
                 )
                 if attempt < retries:
                     time.sleep(backoff)
                     continue
-                else:
-                    raise RuntimeError(
-                        f"Hugging Face inference network failure after {retries} attempts: {net_err}"
-                    ) from net_err
-            except (RuntimeError, ValueError):
+                raise EmbeddingProviderUnavailableError(
+                    f"{provider_label} inference network failure after {retries} attempts: {net_err}"
+                ) from net_err
+            except (EmbeddingProviderUnavailableError, ValueError):
+                raise
+            except RuntimeError:
                 raise
             except Exception as unk_err:
                 last_exception = unk_err
                 if attempt < retries:
                     time.sleep(0.5 * (2 ** (attempt - 1)))
                     continue
-                raise RuntimeError(f"Hugging Face embedding generation failed: {unk_err}") from unk_err
-                
+                raise EmbeddingProviderUnavailableError(
+                    f"{provider_label} embedding generation failed: {unk_err}"
+                ) from unk_err
+
         if last_exception:
-            raise last_exception
-        raise RuntimeError("Hugging Face embedding retry loop terminated unexpectedly without result.")
+            raise EmbeddingProviderUnavailableError(str(last_exception)) from last_exception
+        raise EmbeddingProviderUnavailableError(
+            f"{provider_label} embedding retry loop terminated unexpectedly without result."
+        )
     finally:
         if should_close_client:
             client.close()
+
+
+def embed_query_huggingface(
+    query: str,
+    token: Optional[str] = None,
+    endpoint_url: Optional[str] = None,
+    timeout_seconds: Optional[float] = None,
+    max_retries: Optional[int] = None,
+    client: Optional[httpx.Client] = None
+) -> List[float]:
+    """
+    Generates a 384-dimensional embedding using Hugging Face Serverless Inference API
+    for sentence-transformers/all-MiniLM-L6-v2.
+    """
+    hf_token = token or _get_hf_token()
+    url = (endpoint_url or os.getenv("HF_EMBEDDING_URL", HF_EMBEDDING_URL)).strip()
+    read_timeout = timeout_seconds if timeout_seconds is not None else float(os.getenv("HF_EMBEDDING_TIMEOUT", "15.0"))
+    retries = max_retries if max_retries is not None else int(os.getenv("HF_EMBEDDING_MAX_RETRIES", "2"))
+
+    headers = {
+        "Authorization": f"Bearer {hf_token}",
+        "Content-Type": "application/json",
+        "User-Agent": "JobShield-AI-Service/0.2.0"
+    }
+    payload = {
+        "inputs": query,
+        "options": {
+            "wait_for_model": True,
+            "use_cache": True
+        }
+    }
+    return _post_remote_embedding(
+        provider_label="Hugging Face",
+        url=url,
+        headers=headers,
+        payload=payload,
+        timeout_seconds=read_timeout,
+        max_retries=retries,
+        client=client,
+    )
+
+
+def embed_query_secondary(
+    query: str,
+    endpoint_url: Optional[str] = None,
+    token: Optional[str] = None,
+    timeout_seconds: Optional[float] = None,
+    max_retries: Optional[int] = None,
+    client: Optional[httpx.Client] = None,
+) -> List[float]:
+    """
+    Generates a 384-dimensional all-MiniLM-L6-v2 embedding from a configured compatible secondary provider
+    (e.g., self-hosted HF Text Embeddings Inference, FastEmbed service, or backup HF-compatible endpoint).
+    """
+    url = (
+        endpoint_url
+        or os.getenv("SECONDARY_EMBEDDING_URL")
+        or os.getenv("EMBEDDING_SECONDARY_URL")
+        or ""
+    ).strip()
+    if not url:
+        raise EmbeddingProviderUnavailableError(
+            "Secondary embedding endpoint is not configured.",
+            reason="SECONDARY_EMBEDDING_UNCONFIGURED",
+        )
+
+    configured_model = os.getenv("SECONDARY_EMBEDDING_MODEL", HF_MODEL_NAME).strip()
+    if configured_model.lower() not in COMPATIBLE_MINILM_MODELS:
+        raise ValueError(
+            f"Incompatible secondary embedding model '{configured_model}'. "
+            f"Atlas Vector Search requires {HF_MODEL_NAME} (384 dimensions)."
+        )
+
+    sec_token = (
+        token
+        or os.getenv("SECONDARY_EMBEDDING_TOKEN")
+        or os.getenv("SECONDARY_EMBEDDING_API_KEY")
+        or ""
+    ).strip()
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "JobShield-AI-Service/0.2.0",
+    }
+    if sec_token:
+        headers["Authorization"] = f"Bearer {sec_token}"
+
+    fmt = os.getenv("SECONDARY_EMBEDDING_FORMAT", "hf").strip().lower()
+    if fmt == "openai":
+        payload: Dict[str, Any] = {"input": query, "model": configured_model}
+    else:
+        payload = {"inputs": query}
+
+    read_timeout = timeout_seconds if timeout_seconds is not None else float(os.getenv("SECONDARY_EMBEDDING_TIMEOUT", "15.0"))
+    retries = max_retries if max_retries is not None else int(os.getenv("SECONDARY_EMBEDDING_MAX_RETRIES", "2"))
+
+    return _post_remote_embedding(
+        provider_label="Secondary Embedding Provider",
+        url=url,
+        headers=headers,
+        payload=payload,
+        timeout_seconds=read_timeout,
+        max_retries=retries,
+        client=client,
+    )
 
 def embed_query_local(query: str) -> List[float]:
     """Generates an embedding using the local SentenceTransformer model."""
@@ -302,63 +427,115 @@ def embed_query_local(query: str) -> List[float]:
         logger.error(f"Error embedding query locally: {e}")
         raise
 
+class EmbeddingService:
+    """
+    Provider-abstracted embedding layer preserving 384-dim all-MiniLM-L6-v2 compatibility:
+    1. Primary remote provider (Hugging Face)
+    2. Secondary compatible remote provider (when configured via SECONDARY_EMBEDDING_URL)
+    3. Explicit EmbeddingProviderUnavailableError when neither can serve embeddings
+    """
+
+    def embed_query(self, query: str) -> List[float]:
+        provider = os.getenv("EMBEDDING_PROVIDER", EMBEDDING_PROVIDER).strip().lower()
+        if provider not in ("huggingface", "local"):
+            raise ValueError(
+                f"Unsupported EMBEDDING_PROVIDER '{provider}'. Supported providers are: 'huggingface', 'local'."
+            )
+
+        cache_key = f"{provider}:{query.strip()}"
+        now = time.time()
+        if _EMBEDDING_CACHE_CAPACITY > 0:
+            with _embedding_cache_lock:
+                cached = _embedding_cache.get(cache_key)
+                if cached is not None:
+                    vec, expires_at = cached
+                    if now < expires_at:
+                        _embedding_cache.move_to_end(cache_key)
+                        return list(vec)
+                    del _embedding_cache[cache_key]
+
+        allow_local_fallback = os.getenv("EMBEDDING_ALLOW_LOCAL_FALLBACK", "false").strip().lower() == "true"
+        secondary_url = (
+            os.getenv("SECONDARY_EMBEDDING_URL") or os.getenv("EMBEDDING_SECONDARY_URL") or ""
+        ).strip()
+
+        if provider == "huggingface":
+            primary_err: Optional[Exception] = None
+            try:
+                result = embed_query_huggingface(query)
+            except ValueError as val_err:
+                # Only treat missing primary HF token as fallback-eligible if a secondary endpoint is configured
+                if secondary_url and "Missing Hugging Face API token" in str(val_err):
+                    primary_err = val_err
+                else:
+                    raise
+            except EmbeddingProviderUnavailableError as hf_err:
+                primary_err = hf_err
+
+            if primary_err is not None:
+                if secondary_url:
+                    logger.warning(
+                        "Primary embedding provider failed (%s); trying compatible secondary embedding provider.",
+                        getattr(primary_err, "reason", type(primary_err).__name__),
+                    )
+                    try:
+                        result = embed_query_secondary(query, endpoint_url=secondary_url)
+                    except ValueError:
+                        raise
+                    except Exception as sec_err:
+                        logger.error("Secondary embedding provider also failed: %s", sec_err)
+                        if allow_local_fallback:
+                            logger.warning("Attempting explicitly enabled local embedding fallback...")
+                            try:
+                                result = embed_query_local(query)
+                            except Exception as local_err:
+                                logger.error("Local fallback also failed: %s", local_err)
+                                raise EmbeddingProviderUnavailableError(
+                                    "Threat intelligence search is temporarily unavailable.",
+                                    reason="EMBEDDING_PROVIDER_UNAVAILABLE",
+                                ) from sec_err
+                        else:
+                            raise EmbeddingProviderUnavailableError(
+                                "Threat intelligence search is temporarily unavailable.",
+                                reason="EMBEDDING_PROVIDER_UNAVAILABLE",
+                            ) from sec_err
+                elif allow_local_fallback:
+                    logger.warning(
+                        "Hugging Face remote embedding failed (%s), attempting explicitly enabled local fallback...",
+                        primary_err,
+                    )
+                    try:
+                        result = embed_query_local(query)
+                    except Exception as local_err:
+                        logger.error(f"Local fallback also failed: {local_err}")
+                        raise primary_err
+                else:
+                    raise primary_err
+        else:
+            result = embed_query_local(query)
+
+        if _EMBEDDING_CACHE_CAPACITY > 0:
+            with _embedding_cache_lock:
+                _embedding_cache[cache_key] = (list(result), time.time() + _EMBEDDING_CACHE_TTL_SECONDS)
+                _embedding_cache.move_to_end(cache_key)
+                while len(_embedding_cache) > _EMBEDDING_CACHE_CAPACITY:
+                    _embedding_cache.popitem(last=False)
+
+        return result
+
+
+embedding_service = EmbeddingService()
+
+
 def embed_query(query: str) -> List[float]:
-    """
-    Generates a 384-dimensional embedding for the input query string using
-    the configured EMBEDDING_PROVIDER ('huggingface' or 'local'), caching successful vectors in memory.
-    """
-    provider = os.getenv("EMBEDDING_PROVIDER", EMBEDDING_PROVIDER).strip().lower()
-    if provider not in ("huggingface", "local"):
-        raise ValueError(
-            f"Unsupported EMBEDDING_PROVIDER '{provider}'. Supported providers are: 'huggingface', 'local'."
-        )
-
-    cache_key = f"{provider}:{query.strip()}"
-    now = time.time()
-    if _EMBEDDING_CACHE_CAPACITY > 0:
-        with _embedding_cache_lock:
-            cached = _embedding_cache.get(cache_key)
-            if cached is not None:
-                vec, expires_at = cached
-                if now < expires_at:
-                    _embedding_cache.move_to_end(cache_key)
-                    return list(vec)
-                del _embedding_cache[cache_key]
-
-    allow_local_fallback = os.getenv("EMBEDDING_ALLOW_LOCAL_FALLBACK", "false").strip().lower() == "true"
-
-    if provider == "huggingface":
-        try:
-            result = embed_query_huggingface(query)
-        except Exception as hf_err:
-            if allow_local_fallback:
-                logger.warning(
-                    f"Hugging Face remote embedding failed ({hf_err}), attempting explicitly enabled local fallback..."
-                )
-                try:
-                    result = embed_query_local(query)
-                except Exception as local_err:
-                    logger.error(f"Local fallback also failed: {local_err}")
-                    raise hf_err
-            else:
-                raise hf_err
-    else:
-        result = embed_query_local(query)
-
-    if _EMBEDDING_CACHE_CAPACITY > 0:
-        with _embedding_cache_lock:
-            _embedding_cache[cache_key] = (list(result), time.time() + _EMBEDDING_CACHE_TTL_SECONDS)
-            _embedding_cache.move_to_end(cache_key)
-            while len(_embedding_cache) > _EMBEDDING_CACHE_CAPACITY:
-                _embedding_cache.popitem(last=False)
-
-    return result
+    """Generate a validated 384-dimensional embedding through the EmbeddingService abstraction."""
+    return embedding_service.embed_query(query)
 
 def retrieve_chunks(embedding: List[float], limit: int = 5) -> List[Dict[str, Any]]:
     """Retrieves relevant threat chunks using Atlas Vector Search on threatchunks collection."""
     db = get_db()
     if db is None:
-        raise ValueError("MongoDB not initialized. Cannot retrieve chunks.")
+        raise VectorStoreUnavailableError("MongoDB not initialized. Cannot retrieve chunks.")
 
     # threatchunks has 384-dim embeddings from all-MiniLM-L6-v2 and a vector_index
     # It uses evidenceQuality instead of status; no status filter needed.
