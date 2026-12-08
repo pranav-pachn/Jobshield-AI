@@ -52,6 +52,12 @@ export class V2AgentAdapter implements IEvaluationAdapter {
         decision = "SAFE";
       }
 
+      const evidenceIds = new Set(result.evidence.map((e) => e.id));
+      const totalClaims = result.signals.length;
+      const supportedClaims = result.signals.filter((s) =>
+        s.evidenceId ? evidenceIds.has(s.evidenceId) : result.evidence.length > 0
+      ).length;
+
       return {
         decision,
         mode: result.mode,
@@ -64,6 +70,12 @@ export class V2AgentAdapter implements IEvaluationAdapter {
         inputTokens: result.agentMetrics.inputTokens || 0,
         outputTokens: result.agentMetrics.outputTokens || 0,
         isError: false,
+        fallbackUsed: result.agentMetrics.fallbackUsed,
+        fallbackReason: result.agentMetrics.fallbackReason,
+        evidenceMetrics: {
+          totalClaims,
+          supportedClaims,
+        },
         retrievalMetrics: {
           signalRecall,
           evidenceCoverage

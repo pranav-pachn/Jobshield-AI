@@ -23,6 +23,12 @@ export interface EvaluationResult {
   outputTokens?: number;
   isError: boolean;
   errorMessage?: string;
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
+  evidenceMetrics?: {
+    totalClaims: number;
+    supportedClaims: number;
+  };
   retrievalMetrics?: {
     signalRecall: number;
     evidenceCoverage: number;
@@ -36,6 +42,9 @@ export interface EvaluationResult {
     toolErrors: number;
     invalidToolCalls: number;
     unnecessaryToolCalls?: number;
+    fallbackUsed?: boolean;
+    fallbackReason?: string;
+    finalMode?: string;
   };
 }
 

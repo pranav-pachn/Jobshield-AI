@@ -1,6 +1,5 @@
-import axios from "axios";
 import * as cheerio from "cheerio";
-import { validateUrlForSSRF } from "../utils/ssrfValidator";
+import { safeHttpGet, SSRFBlockedError, validateUrlForSSRF } from "../utils/ssrfValidator";
 import { logger } from "../utils/logger";
 
 // ─── Supported Platforms Configuration ───────────────────────────────────────
@@ -148,37 +147,30 @@ export class JobExtractorService {
       };
     }
 
-    // 2. Fetch HTML with strict timeouts, size limits, and redirect validation
+    // 2. Fetch HTML with connection-time IP pinning, manual per-hop redirect validation, timeout, and size limits
     try {
-      const response = await axios.get(safeUrl, {
+      const { response, finalUrl } = await safeHttpGet(safeUrl, {
         timeout: 8000,
         maxContentLength: 2.5 * 1024 * 1024, // 2.5 MB maximum
         maxBodyLength: 2.5 * 1024 * 1024,
         maxRedirects: 5,
-        beforeRedirect: (options) => {
-          // Validate each redirect destination against SSRF
-          const nextUrl = options.href || `${options.protocol}//${options.host}${options.path}`;
-          validateUrlForSSRF(nextUrl).then((result) => {
-            if (!result.isSafe) {
-              throw new Error(`Unsafe redirect destination blocked: ${result.reason}`);
-            }
-          });
-        },
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.9",
         },
-        validateStatus: (status) => status >= 200 && status < 400,
       });
+
+      const resolvedUrl = finalUrl || safeUrl;
+      const finalDomain = new URL(resolvedUrl).hostname.toLowerCase().replace(/^www\./, "");
 
       const contentType = response.headers["content-type"] || "";
       if (!contentType.includes("text/html") && !contentType.includes("application/xhtml+xml")) {
         return {
           success: false,
-          url: safeUrl,
-          domain,
+          url: resolvedUrl,
+          domain: finalDomain,
           platform,
           platformTrust,
           error: "The provided URL did not return an HTML web page.",
@@ -186,13 +178,13 @@ export class JobExtractorService {
       }
 
       const html = typeof response.data === "string" ? response.data : String(response.data);
-      const parsedData = this.parseJobHtml(html, safeUrl, domain, platform);
+      const parsedData = this.parseJobHtml(html, resolvedUrl, finalDomain, platform);
 
       if (!parsedData.description || parsedData.description.length < 80) {
         return {
           success: false,
-          url: safeUrl,
-          domain,
+          url: resolvedUrl,
+          domain: finalDomain,
           platform,
           platformTrust,
           isBlockedOrRequiresAuth: true,
@@ -203,8 +195,8 @@ export class JobExtractorService {
 
       return {
         success: true,
-        url: safeUrl,
-        domain,
+        url: resolvedUrl,
+        domain: finalDomain,
         platform,
         platformTrust,
         extracted: parsedData,
@@ -215,6 +207,23 @@ export class JobExtractorService {
         },
       };
     } catch (err: any) {
+      if (err instanceof SSRFBlockedError) {
+        logger.warn("[JOB_EXTRACTOR] Blocked unsafe URL or redirect during fetch", {
+          url: safeUrl,
+          blockedUrl: err.url,
+          reason: err.message,
+        });
+        return {
+          success: false,
+          url: safeUrl,
+          domain,
+          platform,
+          platformTrust,
+          isBlockedOrRequiresAuth: false,
+          error: err.message || "The provided URL or redirect target is not permitted.",
+        };
+      }
+
       logger.warn("[JOB_EXTRACTOR] HTML fetch error", {
         url: safeUrl,
         message: err.message,

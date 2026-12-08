@@ -1,10 +1,24 @@
+"""
+[DEPRECATED / LEGACY] V1 Endpoint Evaluation Script
+
+This script targets the legacy V1 route (`POST /api/jobs/analyze`, `finalScore > 40`)
+and legacy `datasets/job_scams.json` layout.
+
+Canonical evaluation commands:
+  - Phase 4 Adversarial Holdout (Policy V1, threshold overall_risk >= 60):
+      python ai-service/phase4_evaluation/evaluate_holdout_b.py
+  - Backend Regression Runner (v1_benchmark.json):
+      npm --prefix backend run evaluate -- --system=V2-AGENT --dataset=v1_benchmark.json
+"""
+
 import json
 import requests
 import time
 import argparse
+import warnings
 from typing import List, Dict, Any
 
-# Configuration
+# Configuration (Legacy V1 endpoint & dataset)
 API_URL = "http://localhost:4000/api/jobs/analyze"
 DATASET_PATH = "../datasets/job_scams.json"
 
@@ -110,8 +124,14 @@ def evaluate(threshold: int = 40):
     print("="*40)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Evaluate JobShield AI Scam Detection")
-    parser.add_argument("--threshold", type=int, default=40, help="Risk score threshold to classify as scam (default: 40)")
+    warnings.warn(
+        "scripts/evaluate_metrics.py is DEPRECATED and targets the legacy V1 /api/jobs/analyze route. "
+        "Use `python ai-service/phase4_evaluation/evaluate_holdout_b.py` for canonical evaluation.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    parser = argparse.ArgumentParser(description="[LEGACY] Evaluate JobShield AI V1 Scam Detection")
+    parser.add_argument("--threshold", type=int, default=40, help="Legacy V1 risk score threshold (default: 40)")
     args = parser.parse_args()
     
     evaluate(threshold=args.threshold)

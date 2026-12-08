@@ -7,7 +7,6 @@
  * 3. Content Extraction via HTML scraping with SSRF protection
  */
 
-import { validateUrlForSSRF } from "../utils/ssrfValidator";
 import jobExtractorService from "./jobExtractorService";
 import { logger } from "../utils/logger";
 

@@ -1,6 +1,7 @@
 import axios from "axios";
 import https from "https";
 import { TLSSocket } from "tls";
+import { createPinnedLookup, validateUrlForSSRF } from "../utils/ssrfValidator";
 
 export type SSLCertificateInfo = {
   valid: boolean;
@@ -93,13 +94,27 @@ export default class DomainIntelligenceService {
   }
 
   async checkSSLCertificate(domain: string): Promise<SSLCertificateInfo> {
+    const ssrfCheck = await validateUrlForSSRF(`https://${domain}`);
+    if (!ssrfCheck.isSafe || !ssrfCheck.hostname || !ssrfCheck.resolvedRecords) {
+      return { valid: false, error: ssrfCheck.reason || "Blocked domain" };
+    }
+
+    const pinnedLookup = createPinnedLookup(ssrfCheck.hostname, ssrfCheck.resolvedRecords);
+    const agent = new https.Agent({ lookup: pinnedLookup, keepAlive: false });
+
     return new Promise((resolve) => {
+      const finish = (info: SSLCertificateInfo) => {
+        agent.destroy();
+        resolve(info);
+      };
+
       const req = https.request(
         {
-          hostname: domain,
+          hostname: ssrfCheck.hostname,
           port: 443,
           method: "GET",
           timeout: 5000,
+          agent,
         },
         (res) => {
           const cert = (res.socket as TLSSocket).getPeerCertificate();
@@ -111,7 +126,7 @@ export default class DomainIntelligenceService {
               ? Math.floor((expiryDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24))
               : undefined;
 
-            resolve({
+            finish({
               valid: true,
               issuer: cert.issuer as Record<string, string>,
               subject: cert.subject as Record<string, string>,
@@ -122,17 +137,17 @@ export default class DomainIntelligenceService {
             return;
           }
 
-          resolve({ valid: false, error: "No SSL certificate found" });
+          finish({ valid: false, error: "No SSL certificate found" });
         }
       );
 
       req.on("error", () => {
-        resolve({ valid: false, error: "SSL connection failed" });
+        finish({ valid: false, error: "SSL connection failed" });
       });
 
       req.on("timeout", () => {
         req.destroy();
-        resolve({ valid: false, error: "SSL connection timeout" });
+        finish({ valid: false, error: "SSL connection timeout" });
       });
 
       req.end();

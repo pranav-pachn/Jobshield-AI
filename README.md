@@ -105,12 +105,17 @@ Most scam checkers only check keywords. JobShield evaluates the entire context:
 
 ---
 
-## 📈 Accuracy & Performance
+## 📈 Evaluation & Benchmarks
 
-- **Tested on Real-World Datasets**: Evaluated against 100+ verified job listings (authentic job postings vs. active scams).
-- **82% Precision & 80% F1 Score**: Highly effective at catching deceptive offers while keeping false alarms low.
-- **Sub-Second Results**: Standard scans complete in under a second for an effortless user experience.
-- **Safe-First Review Strategy**: If an offer looks ambiguous, JobShield flags it for caution rather than making misleading guesses.
+Canonical evaluation uses the **Phase 4 Multi-Agent Pipeline + Decision Policy V1** (threshold: `overall_risk >= 60`) against versioned holdout datasets with ground-truth and adversarial metadata stripped prior to inference:
+
+| Benchmark | Dataset | Cases | Precision | Recall | F1 Score | False Positive Rate | Committed Report |
+|---|---|---|---|---|---|---|---|
+| **Holdout A** (Standard) | `datasets/evaluation/rag_benchmark_holdout_a.json` | 30 (13 scams / 17 legit) | **100.0%** | **100.0%** | **100.0%** | **0.0%** | [`holdout_a_results.json`](ai-service/phase4_evaluation/reports/holdout_a_results.json) |
+| **Holdout B** (Adversarial) | `datasets/evaluation/rag_benchmark_holdout_b_adversarial.json` | 24 (16 scams / 8 hard legit) | **86.67%** | **81.25%** | **83.87%** | **25.0%** (2 FP) | [`holdout_b_results.json`](ai-service/phase4_evaluation/reports/holdout_b_results.json) |
+
+- **Primary Diagnostic Metric**: Holdout B (**83.87% F1**, **25.0% FPR**) reflects performance on adversarial cases (obfuscated scams and legitimate startups using personal/generic domains).
+- **Safe-First Review Strategy**: Ambiguous or degraded investigations escalate to human review (`HUMAN_REVIEW`) under Decision Policy V1 rather than forcing confident predictions.
 
 ---
 
@@ -187,20 +192,28 @@ Open **http://localhost:3000** in your browser to start using JobShield AI!
 
 ---
 
-## 🧪 Testing
+## 🧪 Evaluation & Testing
 
-Run automated checks to verify your setup:
-
+### Canonical Benchmark Command
 ```bash
+# Run the canonical Phase 4 adversarial holdout benchmark (Decision Policy V1, threshold >= 60)
+python ai-service/phase4_evaluation/evaluate_holdout_b.py
+```
+
+### Regression & Smoke Checks
+```bash
+# Backend dataset regression evaluation (v1_benchmark.json, V2-Agent)
+npm --prefix backend run evaluate -- --system=V2-AGENT --dataset=v1_benchmark.json
+
+# Unit tests
+npm --prefix backend test
+python -m pytest ai-service/tests
+
 # Quick smoke test (sample scans)
 npm run smoke:test:quick
-
-# Full dataset evaluation
-npm run smoke:test:full
-
-# End-to-end audit
-npx ts-node backend/scripts/verifyGoldenPath.ts
 ```
+
+> **Note:** Legacy scripts under `scripts/evaluate_metrics.py` target the deprecated V1 `/api/jobs/analyze` (`finalScore > 40`) path and are retained only for historical reference.
 
 ---
 
