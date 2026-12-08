@@ -2,8 +2,16 @@ import os
 import math
 import time
 import logging
-from typing import List, Dict, Any, Optional
+import threading
+from collections import OrderedDict
+from typing import List, Dict, Any, Optional, Tuple
 import httpx
+
+try:
+    from app.utils.memory_monitor import log_memory
+except ImportError:  # pragma: no cover - standalone script import fallback
+    def log_memory(stage: str) -> None:
+        return None
 
 try:
     from dotenv import load_dotenv
@@ -25,6 +33,37 @@ HF_EMBEDDING_URL = os.getenv('HF_EMBEDDING_URL', HF_DEFAULT_ENDPOINT).strip()
 _client = None
 _db = None
 _embed_model = None
+
+# Bounded in-memory cache for successful embeddings (avoids Redis overhead on free tier)
+_EMBEDDING_CACHE_CAPACITY = int(os.getenv("EMBEDDING_CACHE_CAPACITY", "256"))
+_EMBEDDING_CACHE_TTL_SECONDS = float(os.getenv("EMBEDDING_CACHE_TTL_SECONDS", "3600"))
+_embedding_cache: "OrderedDict[str, Tuple[List[float], float]]" = OrderedDict()
+_embedding_cache_lock = threading.Lock()
+
+
+def clear_embedding_cache() -> None:
+    """Clear the in-memory embedding cache (primarily for tests)."""
+    with _embedding_cache_lock:
+        _embedding_cache.clear()
+
+
+def _parse_retry_after_seconds(resp: Any) -> Optional[float]:
+    """Extract Retry-After or rate-limit reset delay in seconds when provided."""
+    headers = getattr(resp, "headers", None)
+    if not headers or not hasattr(headers, "get"):
+        return None
+
+    for key in ("retry-after", "Retry-After", "x-ratelimit-reset", "ratelimit-reset"):
+        raw = headers.get(key)
+        if raw is None or not isinstance(raw, (str, int, float)):
+            continue
+        try:
+            delay = float(str(raw).strip())
+            if math.isfinite(delay) and delay >= 0:
+                return delay
+        except ValueError:
+            continue
+    return None
 
 def _get_hf_token() -> str:
     """Retrieve canonical HF token, falling back to legacy variable names."""
@@ -100,17 +139,20 @@ def embed_query_huggingface(
     query: str,
     token: Optional[str] = None,
     endpoint_url: Optional[str] = None,
-    timeout_seconds: float = 15.0,
-    max_retries: int = 3,
+    timeout_seconds: Optional[float] = None,
+    max_retries: Optional[int] = None,
     client: Optional[httpx.Client] = None
 ) -> List[float]:
     """
     Generates a 384-dimensional embedding using Hugging Face Serverless Inference API
     for sentence-transformers/all-MiniLM-L6-v2.
-    Implements explicit timeout and bounded exponential backoff retries.
+    Implements explicit connect/read timeouts, Retry-After awareness, and bounded retries.
     """
     hf_token = token or _get_hf_token()
     url = endpoint_url or HF_EMBEDDING_URL
+    read_timeout = timeout_seconds if timeout_seconds is not None else float(os.getenv("HF_EMBEDDING_TIMEOUT", "15.0"))
+    retries = max_retries if max_retries is not None else int(os.getenv("HF_EMBEDDING_MAX_RETRIES", "2"))
+    retries = max(1, retries)
     
     headers = {
         "Authorization": f"Bearer {hf_token}",
@@ -125,7 +167,7 @@ def embed_query_huggingface(
         }
     }
     
-    timeout_cfg = httpx.Timeout(connect=5.0, read=timeout_seconds, write=5.0, pool=5.0)
+    timeout_cfg = httpx.Timeout(connect=5.0, read=read_timeout, write=5.0, pool=5.0)
     should_close_client = False
     if client is None:
         client = httpx.Client(timeout=timeout_cfg)
@@ -133,10 +175,26 @@ def embed_query_huggingface(
         
     last_exception: Optional[Exception] = None
     try:
-        for attempt in range(1, max_retries + 1):
+        for attempt in range(1, retries + 1):
             try:
+                log_memory("before_hf_request")
                 resp = client.post(url, headers=headers, json=payload)
-                
+                log_memory("after_hf_request")
+                logger.info(
+                    "HF inference status=%s attempt=%d/%d",
+                    resp.status_code,
+                    attempt,
+                    retries,
+                )
+
+                raw_body = str(getattr(resp, "text", "") or "").strip()[:500]
+                if resp.status_code >= 400:
+                    logger.error(
+                        "HF inference failed: status=%s body=%s",
+                        resp.status_code,
+                        raw_body,
+                    )
+
                 # Success
                 if resp.status_code == 200:
                     try:
@@ -145,21 +203,31 @@ def embed_query_huggingface(
                         raise ValueError(f"Failed to parse Hugging Face response as JSON: {parse_err}") from parse_err
                     return _parse_hf_response(data, expected_dim=384)
                     
-                # Permanent auth failure: fail fast without retry
+                # Permanent auth or billing failure: fail fast without retry
                 if resp.status_code in (401, 403):
-                    err_msg = f"Hugging Face authentication failed (HTTP {resp.status_code}): {resp.text.strip()[:300]}. Please verify HF_TOKEN."
-                    logger.error(err_msg)
+                    err_msg = f"Hugging Face authentication failed (HTTP {resp.status_code}): {raw_body[:300]}. Please verify HF_TOKEN."
+                    raise RuntimeError(err_msg)
+
+                if resp.status_code == 402:
+                    err_msg = f"Hugging Face inference billing/credits required (HTTP 402): {raw_body[:300]}"
                     raise RuntimeError(err_msg)
                     
                 # Bad request: fail fast
                 if resp.status_code == 400:
-                    err_msg = f"Hugging Face bad request (HTTP 400): {resp.text.strip()[:300]}"
-                    logger.error(err_msg)
+                    err_msg = f"Hugging Face bad request (HTTP 400): {raw_body[:300]}"
                     raise ValueError(err_msg)
                     
                 # Transient rate limit (429) or model loading (503) or gateway errors (500, 502, 504)
                 if resp.status_code in (429, 500, 502, 503, 504):
+                    retry_after = _parse_retry_after_seconds(resp)
+                    if retry_after is not None and retry_after > 15.0:
+                        raise RuntimeError(
+                            f"Hugging Face rate limit reset too long ({retry_after:.1f}s) on HTTP {resp.status_code}: {raw_body[:300]}"
+                        )
+
                     backoff = 0.5 * (2 ** (attempt - 1))
+                    if retry_after is not None:
+                        backoff = max(backoff, retry_after)
                     try:
                         resp_json = resp.json()
                         if isinstance(resp_json, dict) and "estimated_time" in resp_json:
@@ -169,41 +237,41 @@ def embed_query_huggingface(
                         pass
                         
                     logger.warning(
-                        f"Hugging Face inference attempt {attempt}/{max_retries} returned HTTP {resp.status_code}. "
+                        f"Hugging Face inference attempt {attempt}/{retries} returned HTTP {resp.status_code}. "
                         f"Retrying in {backoff:.2f}s..."
                     )
-                    if attempt < max_retries:
+                    if attempt < retries:
                         time.sleep(backoff)
                         continue
                     else:
                         raise RuntimeError(
-                            f"Hugging Face inference failed after {max_retries} attempts with HTTP {resp.status_code}: {resp.text.strip()[:300]}"
+                            f"Hugging Face inference failed after {retries} attempts with HTTP {resp.status_code}: {raw_body[:300]}"
                         )
                         
                 # Any other unexpected HTTP status
                 raise RuntimeError(
-                    f"Hugging Face inference returned unexpected HTTP {resp.status_code}: {resp.text.strip()[:300]}"
+                    f"Hugging Face inference returned unexpected HTTP {resp.status_code}: {raw_body[:300]}"
                 )
                 
             except (httpx.TimeoutException, httpx.ConnectError) as net_err:
                 last_exception = net_err
                 backoff = 0.5 * (2 ** (attempt - 1))
                 logger.warning(
-                    f"Hugging Face inference network error on attempt {attempt}/{max_retries}: {net_err}. "
+                    f"Hugging Face inference network error on attempt {attempt}/{retries}: {net_err}. "
                     f"Retrying in {backoff:.2f}s..."
                 )
-                if attempt < max_retries:
+                if attempt < retries:
                     time.sleep(backoff)
                     continue
                 else:
                     raise RuntimeError(
-                        f"Hugging Face inference network failure after {max_retries} attempts: {net_err}"
+                        f"Hugging Face inference network failure after {retries} attempts: {net_err}"
                     ) from net_err
             except (RuntimeError, ValueError):
                 raise
             except Exception as unk_err:
                 last_exception = unk_err
-                if attempt < max_retries:
+                if attempt < retries:
                     time.sleep(0.5 * (2 ** (attempt - 1)))
                     continue
                 raise RuntimeError(f"Hugging Face embedding generation failed: {unk_err}") from unk_err
@@ -237,32 +305,54 @@ def embed_query_local(query: str) -> List[float]:
 def embed_query(query: str) -> List[float]:
     """
     Generates a 384-dimensional embedding for the input query string using
-    the configured EMBEDDING_PROVIDER ('huggingface' or 'local').
+    the configured EMBEDDING_PROVIDER ('huggingface' or 'local'), caching successful vectors in memory.
     """
     provider = os.getenv("EMBEDDING_PROVIDER", EMBEDDING_PROVIDER).strip().lower()
+    if provider not in ("huggingface", "local"):
+        raise ValueError(
+            f"Unsupported EMBEDDING_PROVIDER '{provider}'. Supported providers are: 'huggingface', 'local'."
+        )
+
+    cache_key = f"{provider}:{query.strip()}"
+    now = time.time()
+    if _EMBEDDING_CACHE_CAPACITY > 0:
+        with _embedding_cache_lock:
+            cached = _embedding_cache.get(cache_key)
+            if cached is not None:
+                vec, expires_at = cached
+                if now < expires_at:
+                    _embedding_cache.move_to_end(cache_key)
+                    return list(vec)
+                del _embedding_cache[cache_key]
+
     allow_local_fallback = os.getenv("EMBEDDING_ALLOW_LOCAL_FALLBACK", "false").strip().lower() == "true"
-    
+
     if provider == "huggingface":
         try:
-            return embed_query_huggingface(query)
+            result = embed_query_huggingface(query)
         except Exception as hf_err:
             if allow_local_fallback:
                 logger.warning(
                     f"Hugging Face remote embedding failed ({hf_err}), attempting explicitly enabled local fallback..."
                 )
                 try:
-                    return embed_query_local(query)
+                    result = embed_query_local(query)
                 except Exception as local_err:
                     logger.error(f"Local fallback also failed: {local_err}")
-            raise hf_err
-            
-    elif provider == "local":
-        return embed_query_local(query)
-        
+                    raise hf_err
+            else:
+                raise hf_err
     else:
-        raise ValueError(
-            f"Unsupported EMBEDDING_PROVIDER '{provider}'. Supported providers are: 'huggingface', 'local'."
-        )
+        result = embed_query_local(query)
+
+    if _EMBEDDING_CACHE_CAPACITY > 0:
+        with _embedding_cache_lock:
+            _embedding_cache[cache_key] = (list(result), time.time() + _EMBEDDING_CACHE_TTL_SECONDS)
+            _embedding_cache.move_to_end(cache_key)
+            while len(_embedding_cache) > _EMBEDDING_CACHE_CAPACITY:
+                _embedding_cache.popitem(last=False)
+
+    return result
 
 def retrieve_chunks(embedding: List[float], limit: int = 5) -> List[Dict[str, Any]]:
     """Retrieves relevant threat chunks using Atlas Vector Search on threatchunks collection."""
@@ -309,9 +399,12 @@ def retrieve_chunks(embedding: List[float], limit: int = 5) -> List[Dict[str, An
 
     collection = db['threatchunks']
     try:
-        return list(collection.aggregate(pipeline))
+        results = list(collection.aggregate(pipeline))
+        log_memory("after_rag_retrieval")
+        return results
     except Exception as e:
         logging.error(f"Error executing vector search on threatchunks: {e}")
+        log_memory("after_rag_retrieval")
         return []
 
 def rerank_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

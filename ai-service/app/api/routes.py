@@ -15,7 +15,7 @@ from fastapi.responses import StreamingResponse
 from app.schemas.agent_contracts import InvestigationInput
 from app.orchestrator.investigation_orchestrator import orchestrate_investigation_stream
 
-MAX_ACTIVE = int(os.environ.get("INVESTIGATION_MAX_ACTIVE", 20))
+MAX_ACTIVE = int(os.environ.get("INVESTIGATION_MAX_ACTIVE", 1))
 MAX_QUEUED = int(os.environ.get("INVESTIGATION_MAX_QUEUED", 30))
 
 _active_sem = asyncio.Semaphore(MAX_ACTIVE)

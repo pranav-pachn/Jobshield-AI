@@ -8,6 +8,7 @@ from services.rag_retrieval import (
     embed_query,
     embed_query_huggingface,
     embed_query_local,
+    clear_embedding_cache,
     _validate_and_normalize_vector,
     _parse_hf_response
 )
@@ -257,3 +258,78 @@ def test_scam_detection_startup_remote_huggingface(monkeypatch):
 
     model_status = get_model_status()
     assert model_status["models_loaded"]["semantic"] is True
+
+
+def test_huggingface_billing_error_402_logs_status_without_token(caplog):
+    mock_resp = MagicMock()
+    mock_resp.status_code = 402
+    mock_resp.text = "Payment Required: Out of inference credits"
+    secret = "hf_super_secret_token_do_not_log"
+
+    with caplog.at_level("INFO"):
+        with patch.object(httpx.Client, "post", return_value=mock_resp) as mock_post:
+            with pytest.raises(RuntimeError, match="billing/credits required \\(HTTP 402\\)"):
+                embed_query_huggingface("test query", token=secret, max_retries=3)
+            assert mock_post.call_count == 1
+
+    log_output = caplog.text
+    assert "HF inference status=402" in log_output
+    assert "HF inference failed: status=402 body=Payment Required" in log_output
+    assert secret not in log_output
+
+
+def test_huggingface_retry_after_respected_and_long_cooldown_fails_fast():
+    mock_429_short = MagicMock()
+    mock_429_short.status_code = 429
+    mock_429_short.text = "Rate limited"
+    mock_429_short.headers = {"Retry-After": "3"}
+    mock_429_short.json.return_value = {"error": "Rate limited"}
+
+    mock_200 = MagicMock()
+    mock_200.status_code = 200
+    mock_200.json.return_value = _make_dummy_vector(384)
+
+    with patch.object(httpx.Client, "post", side_effect=[mock_429_short, mock_200]) as mock_post:
+        with patch("time.sleep") as mock_sleep:
+            res = embed_query_huggingface("retry after test", token="dummy", max_retries=2)
+            assert len(res) == 384
+            assert mock_post.call_count == 2
+            mock_sleep.assert_called_once_with(3.0)
+
+    mock_429_long = MagicMock()
+    mock_429_long.status_code = 429
+    mock_429_long.text = "Quota exhausted"
+    mock_429_long.headers = {"Retry-After": "3600"}
+    mock_429_long.json.return_value = {"error": "Quota exhausted"}
+
+    with patch.object(httpx.Client, "post", return_value=mock_429_long) as mock_post_long:
+        with pytest.raises(RuntimeError, match="rate limit reset too long"):
+            embed_query_huggingface("long retry test", token="dummy", max_retries=3)
+        assert mock_post_long.call_count == 1
+
+
+def test_embed_query_caches_successful_vectors(monkeypatch):
+    clear_embedding_cache()
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "huggingface")
+    monkeypatch.setenv("HF_TOKEN", "valid_mock_token")
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = _make_dummy_vector(384)
+
+    with patch.object(httpx.Client, "post", return_value=mock_resp) as mock_post:
+        res1 = embed_query("cached scam text")
+        res2 = embed_query("  cached scam text  ")
+        assert res1 == res2
+        assert mock_post.call_count == 1
+
+
+def test_routes_default_max_active_is_one(monkeypatch):
+    monkeypatch.delenv("INVESTIGATION_MAX_ACTIVE", raising=False)
+    import importlib
+    import app.api.routes as routes_mod
+
+    reloaded = importlib.reload(routes_mod)
+    assert reloaded.MAX_ACTIVE == 1
+
+

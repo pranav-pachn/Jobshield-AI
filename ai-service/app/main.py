@@ -6,6 +6,13 @@ from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+from app.utils.memory_monitor import log_memory
+log_memory("application_start")
+
 from app.api.routes import router
 from services.scam_detection import initialize_models, get_model_status
 from app.llm.telemetry.recorder import (
@@ -13,10 +20,6 @@ from app.llm.telemetry.recorder import (
     stop_telemetry_worker,
     shutdown_telemetry_worker
 )
-
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="JobShield AI Service",
@@ -46,6 +49,7 @@ app.add_middleware(
 )
 
 app.include_router(router, prefix="/api")
+log_memory("services_initialized")
 
 
 def evaluate_readiness() -> Tuple[int, Dict[str, Any]]:
@@ -160,6 +164,7 @@ async def startup_event():
     try:
         model_status = initialize_models()
         logger.info(f"Model initialization status: {model_status}")
+        log_memory("models_initialized")
     except Exception as e:
         logger.error(f"Failed to initialize models during startup: {e}")
         logger.warning("System will continue with rule-based and LLM gateway detection")

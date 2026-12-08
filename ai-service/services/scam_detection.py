@@ -5,13 +5,12 @@ from typing import Dict, List, Tuple, Optional
 import asyncio
 import numpy as np
 import json
-from sklearn.metrics.pairwise import cosine_similarity
 
 # Deployment toggle: keep real AI disabled for lightweight production deployments.
 USE_REAL_AI = os.getenv("USE_REAL_AI", "false").lower() == "true"
 PRELOAD_HEAVY_MODELS = os.getenv("PRELOAD_HEAVY_MODELS", "false").lower() == "true"
 
-# The transformers imports have been moved inside the initialization functions to prevent startup crashes.
+# Heavy ML/transformers/sklearn imports are lazy-loaded inside local-model functions to minimize production RAM.
 
 # STEP 6: Import Hybrid Intelligence module
 from services.hybrid_intelligence import calculate_hybrid_score, merge_scores_from_pipeline, explain_hybrid_score
@@ -712,6 +711,8 @@ def get_semantic_similarity_score(text: str) -> Tuple[float, List[str]]:
         return 0.0, []
     
     try:
+        from sklearn.metrics.pairwise import cosine_similarity
+
         # Encode the input text
         text_embedding = model.encode([text])
         

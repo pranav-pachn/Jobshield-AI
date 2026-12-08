@@ -1,0 +1,6 @@
+-r requirements-prod.txt
+scikit-learn>=1.5.0
+pandas>=2.2.0
+torch>=2.4.0
+transformers>=4.40.0
+sentence-transformers>=3.0.0
