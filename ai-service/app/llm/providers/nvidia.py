@@ -1,12 +1,11 @@
 import time
-import json
 import logging
-from pydantic import ValidationError
 
 logger = logging.getLogger(__name__)
 from app.llm.providers.base import LLMProvider
 from app.llm.schemas import LLMRequest, LLMResponse, ProviderMetadata, TokenUsage
 from app.llm.config import config
+from app.llm.parsers import parse_structured_output
 from app.llm.exceptions import (
     ProviderAPIError,
     ProviderRateLimitError,
@@ -76,17 +75,7 @@ class NVIDIAProvider(LLMProvider):
             parsed_output = None
             
             if request.response_model and text_content:
-                clean_content = text_content
-                if clean_content.startswith("```json"):
-                    clean_content = clean_content[7:-3].strip()
-                elif clean_content.startswith("```"):
-                    clean_content = clean_content[3:-3].strip()
-                    
-                try:
-                    data = json.loads(clean_content)
-                    parsed_output = request.response_model.model_validate(data)
-                except (json.JSONDecodeError, ValidationError) as e:
-                    raise ProviderOutputParsingError(f"Failed to parse NVIDIA output: {str(e)}")
+                parsed_output = parse_structured_output(text_content, request.response_model, "NVIDIA")
                     
             usage = None
             if hasattr(response, "usage") and response.usage:

@@ -1,6 +1,8 @@
 from typing import List, Optional, Dict, Any, Literal, TypeVar, Generic
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from enum import Enum
+
+from app.llm.parsers import normalize_list_field
 
 class InvestigationState(str, Enum):
     RECEIVED = "RECEIVED"
@@ -62,11 +64,21 @@ class ContentInvestigatorOutput(BaseModel):
     riskScore: float = Field(default=50.0, ge=0, le=100)
     confidence: float = Field(default=0.5, ge=0, le=1)
 
+    @field_validator("riskSignals", mode="before")
+    @classmethod
+    def _normalize_risk_signals(cls, value: Any) -> Any:
+        return normalize_list_field(value)
+
 class RecruiterInvestigatorOutput(BaseModel):
     agent: Literal["recruiter_investigator"] = "recruiter_investigator"
     identitySignals: List[Signal] = Field(default_factory=list)
     consistencyScore: float = Field(default=50.0, ge=0, le=100)
     status: Literal["success", "insufficient_evidence", "failed"] = "success"
+
+    @field_validator("identitySignals", mode="before")
+    @classmethod
+    def _normalize_identity_signals(cls, value: Any) -> Any:
+        return normalize_list_field(value)
 
 class ThreatMatch(BaseModel):
     sourceId: str
@@ -81,6 +93,11 @@ class ThreatIntelligenceOutput(BaseModel):
     matches: List[ThreatMatch]
     confidence: float = Field(ge=0, le=1)
     status: Literal["success", "failed"] = "success"
+
+    @field_validator("matches", mode="before")
+    @classmethod
+    def _normalize_matches(cls, value: Any) -> Any:
+        return normalize_list_field(value)
 
 class ContradictionDetail(BaseModel):
     description: str
@@ -105,6 +122,11 @@ class FinalDecisionOutput(BaseModel):
     evidence: List[Dict[str, Any]] = Field(default_factory=list)
     contradictions: List[str] = Field(default_factory=list)
     recommendations: List[str] = Field(default_factory=list)
+
+    @field_validator("why", "evidence", "contradictions", "recommendations", mode="before")
+    @classmethod
+    def _normalize_list_fields(cls, value: Any) -> Any:
+        return normalize_list_field(value)
 
 class AgentFailure(BaseModel):
     agent: str

@@ -44,9 +44,14 @@ Output your analysis strictly in the following JSON format:
       "claim": "string (what the evidence says)"
     }
   ],
-  "contradictions": ["string (how you resolved any contradictions, or none)"],
+  "contradictions": ["string (how you resolved any contradictions; return [] if none)"],
   "recommendations": ["string (actionable advice for the candidate)"]
 }
+
+Strict JSON array rules:
+- For "contradictions", "why", "evidence", and "recommendations": always return a JSON array.
+- If no contradictions are found, return [].
+- Never return "None", "null", or an empty string for any array field.
 """
 
     user_prompt = f"=== JOB TEXT ===\n{input_data.jobText}\n\n=== EVIDENCE BUNDLE ===\n{evidence_bundle.model_dump_json(indent=2)}"

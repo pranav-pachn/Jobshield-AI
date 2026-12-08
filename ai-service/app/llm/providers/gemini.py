@@ -1,10 +1,9 @@
 import time
-import json
 import logging
-from pydantic import BaseModel, ValidationError
 from app.llm.providers.base import LLMProvider
 from app.llm.schemas import LLMRequest, LLMResponse, ProviderMetadata, TokenUsage
 from app.llm.config import config
+from app.llm.parsers import parse_structured_output, sanitize_gemini_schema
 from app.llm.exceptions import (
     ProviderAPIError,
     ProviderRateLimitError,
@@ -70,11 +69,11 @@ class GeminiProvider(LLMProvider):
             types.Content(role="user", parts=[types.Part.from_text(text=request.prompt)])
         )
         
-        # Determine schema config
+        # Determine schema config (sanitized for Gemini Developer API compatibility)
         response_schema = None
         response_mime_type = "text/plain"
         if request.response_model:
-            response_schema = request.response_model.model_json_schema()
+            response_schema = sanitize_gemini_schema(request.response_model.model_json_schema())
             response_mime_type = "application/json"
             
         generation_config = types.GenerateContentConfig(
@@ -99,11 +98,7 @@ class GeminiProvider(LLMProvider):
             parsed_output = None
             
             if request.response_model and text_content:
-                try:
-                    data = json.loads(text_content)
-                    parsed_output = request.response_model.model_validate(data)
-                except (json.JSONDecodeError, ValidationError) as e:
-                    raise ProviderOutputParsingError(f"Failed to parse Gemini output: {str(e)}")
+                parsed_output = parse_structured_output(text_content, request.response_model, "Gemini")
                     
             usage = None
             if response.usage_metadata:

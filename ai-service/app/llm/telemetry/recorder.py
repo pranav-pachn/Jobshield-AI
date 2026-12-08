@@ -10,17 +10,29 @@ logger = logging.getLogger(__name__)
 # Backend runs on port 4000 (Express API). On Render, configure BACKEND_URL via environment variable.
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:4000").rstrip("/")
 TELEMETRY_ENDPOINT = f"{BACKEND_URL}/api/telemetry/llm-invocation"
+TELEMETRY_ENABLED = os.getenv("TELEMETRY_ENABLED", "true").strip().lower() == "true"
 
 # Non-blocking async queue for fire-and-forget telemetry
 _telemetry_queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
 _worker_task: Optional[asyncio.Task] = None
 _session: Optional[aiohttp.ClientSession] = None
 _is_running = False
+_auth_warning_logged = False
+
+
+def _get_telemetry_headers() -> dict:
+    token = (os.getenv("TELEMETRY_API_TOKEN") or os.getenv("INTERNAL_SERVICE_TOKEN") or "").strip()
+    if not token:
+        return {}
+    return {
+        "x-telemetry-token": token,
+        "Authorization": f"Bearer {token}",
+    }
 
 
 async def _telemetry_worker():
     """Background worker that flushes the telemetry queue in batches."""
-    global _session
+    global _session, _auth_warning_logged
     timeout = aiohttp.ClientTimeout(total=5)
     _session = aiohttp.ClientSession(timeout=timeout)
     try:
@@ -39,10 +51,26 @@ async def _telemetry_worker():
                     break
                     
             try:
-                payload = [record.model_dump() for record in batch]
-                async with _session.post(TELEMETRY_ENDPOINT, json=payload) as response:
-                    if response.status not in (200, 201, 202):
-                        logger.warning(f"Telemetry API returned status {response.status}")
+                if TELEMETRY_ENABLED:
+                    headers = _get_telemetry_headers()
+                    if not headers:
+                        if not _auth_warning_logged:
+                            logger.info(
+                                "Telemetry push skipped: TELEMETRY_API_TOKEN / INTERNAL_SERVICE_TOKEN not configured."
+                            )
+                            _auth_warning_logged = True
+                    else:
+                        payload = [record.model_dump() for record in batch]
+                        async with _session.post(TELEMETRY_ENDPOINT, json=payload, headers=headers) as response:
+                            if response.status in (401, 403):
+                                if not _auth_warning_logged:
+                                    logger.warning(
+                                        "Telemetry API returned status %s; check TELEMETRY_API_TOKEN synchronization between ai-service and backend.",
+                                        response.status,
+                                    )
+                                    _auth_warning_logged = True
+                            elif response.status not in (200, 201, 202):
+                                logger.warning(f"Telemetry API returned status {response.status}")
             except Exception as e:
                 # Fire and forget. Telemetry must NEVER prevent an investigation from completing.
                 logger.warning(f"Telemetry push skipped (backend unavailable or non-responsive): {e}")
