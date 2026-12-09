@@ -1,15 +1,26 @@
 "use client";
 
-import { FinalDecisionOutput } from "@/lib/investigationTypes";
-import { AlertTriangle, ShieldCheck, ShieldAlert, Shield, Clock, HelpCircle } from "lucide-react";
+import { DecisionPolicyResult, FinalDecisionOutput, InvestigationState } from "@/lib/investigationTypes";
+import { ShieldCheck, ShieldAlert, Shield, Clock, HelpCircle } from "lucide-react";
 
 interface VerdictHeaderProps {
   finalDecision?: FinalDecisionOutput;
+  decisionPolicy?: DecisionPolicyResult;
+  traceState?: InvestigationState;
+  degradationReason?: string;
+  policyRiskScore?: number;
   totalLatencyMs?: number;
 }
 
-export function VerdictHeader({ finalDecision, totalLatencyMs }: VerdictHeaderProps) {
-  if (!finalDecision) {
+export function VerdictHeader({
+  finalDecision,
+  decisionPolicy,
+  traceState,
+  degradationReason,
+  policyRiskScore,
+  totalLatencyMs,
+}: VerdictHeaderProps) {
+  if (!finalDecision && !decisionPolicy) {
     return (
       <div className="p-8 rounded-xl bg-surface border border-slate-800 text-center">
         <h2 className="text-xl font-serif text-slate-400">Verdict Unavailable</h2>
@@ -18,8 +29,13 @@ export function VerdictHeader({ finalDecision, totalLatencyMs }: VerdictHeaderPr
     );
   }
 
-  const { verdict, riskScore, confidence } = finalDecision;
-  const rawVerdict = String(verdict).toUpperCase();
+  const verdict = finalDecision?.verdict;
+  const riskScore = finalDecision?.riskScore ?? policyRiskScore ?? 0;
+  const confidence = finalDecision?.confidence ?? (decisionPolicy ? decisionPolicy.confidence / 100 : 0);
+  const rawVerdict = String(verdict || decisionPolicy?.decision || "").toUpperCase();
+  const policyDecision = decisionPolicy?.decision;
+  const effectivePolicyRisk = policyRiskScore ?? decisionPolicy?.risk;
+  const isIncomplete = traceState === "PARTIAL" || traceState === "DEGRADED";
 
   let bgColor = "bg-surface";
   let borderColor = "border-slate-800";
@@ -29,13 +45,22 @@ export function VerdictHeader({ finalDecision, totalLatencyMs }: VerdictHeaderPr
   let subtitle = "";
   let isHumanReview = false;
 
+  const policyIsReview = policyDecision === "HUMAN_REVIEW" || isIncomplete;
+  const policyIsScam = policyDecision === "SCAM";
+  const policyIsSafe = policyDecision === "SAFE";
+
   const isHighRisk =
-    rawVerdict === "SCAM" ||
-    rawVerdict.includes("HIGH") ||
-    rawVerdict.includes("FRAUD") ||
-    (typeof riskScore === "number" && riskScore >= 70);
+    !policyIsReview &&
+    !policyIsSafe &&
+    (policyIsScam ||
+      rawVerdict === "SCAM" ||
+      rawVerdict.includes("HIGH") ||
+      rawVerdict.includes("FRAUD") ||
+      rawVerdict === "CRITICAL" ||
+      (typeof riskScore === "number" && riskScore >= 70));
 
   const isReview =
+    policyIsReview ||
     rawVerdict === "HUMAN_REVIEW" ||
     rawVerdict.includes("REVIEW") ||
     rawVerdict.includes("SUSPICIOUS") ||
@@ -43,10 +68,12 @@ export function VerdictHeader({ finalDecision, totalLatencyMs }: VerdictHeaderPr
     (typeof riskScore === "number" && riskScore >= 35 && riskScore < 70);
 
   const isSafe =
-    rawVerdict === "SAFE" ||
-    rawVerdict.includes("SAFE") ||
-    rawVerdict.includes("LOW") ||
-    (typeof riskScore === "number" && riskScore < 35);
+    !policyIsReview &&
+    !policyIsScam &&
+    (policyIsSafe ||
+      rawVerdict === "SAFE" ||
+      rawVerdict.includes("LOW") ||
+      (typeof riskScore === "number" && riskScore < 35));
 
   if (isHighRisk) {
     bgColor = "bg-red-950/20";
@@ -62,7 +89,9 @@ export function VerdictHeader({ finalDecision, totalLatencyMs }: VerdictHeaderPr
     Icon = HelpCircle;
     title = "Human Review Required";
     isHumanReview = true;
-    subtitle = "This investigation contains conflicting or incomplete evidence and should be reviewed before proceeding.";
+    subtitle = isIncomplete
+      ? "Safety policy escalated this investigation to human review because one or more checks were incomplete or degraded."
+      : "This investigation contains conflicting or incomplete evidence and should be reviewed before proceeding.";
   } else if (isSafe) {
     bgColor = "bg-emerald-950/20";
     borderColor = "border-emerald-500/30";
@@ -71,7 +100,6 @@ export function VerdictHeader({ finalDecision, totalLatencyMs }: VerdictHeaderPr
     title = "Looks Safe";
     subtitle = "JobShield found no significant indicators of job fraud in this investigation.";
   } else {
-    // Fallback for unexpected states
     bgColor = "bg-slate-900/60";
     borderColor = "border-slate-700/60";
     textColor = "text-slate-300";
@@ -90,6 +118,30 @@ export function VerdictHeader({ finalDecision, totalLatencyMs }: VerdictHeaderPr
           <Icon className={`h-7 w-7 ${textColor}`} />
         </div>
 
+        {(policyDecision || traceState) && (
+          <div className="flex flex-wrap items-center justify-center gap-2 mb-2 text-[11px] font-mono">
+            {policyDecision && (
+              <span className="px-2 py-0.5 rounded bg-slate-900/80 border border-slate-700 text-slate-200">
+                System Decision: {policyDecision}
+              </span>
+            )}
+            {finalDecision && (
+              <span className="px-2 py-0.5 rounded bg-slate-900/60 border border-slate-800 text-slate-300">
+                Agent Assessment: {finalDecision.verdict} ({Math.round(finalDecision.riskScore)}/100)
+              </span>
+            )}
+            {traceState && (
+              <span className={`px-2 py-0.5 rounded border ${
+                isIncomplete
+                  ? "bg-amber-500/10 border-amber-500/30 text-amber-300"
+                  : "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+              }`}>
+                Completeness: {traceState}
+              </span>
+            )}
+          </div>
+        )}
+
         <h2 className={`font-serif text-3xl sm:text-4xl font-normal tracking-tight ${textColor}`}>
           {title}
         </h2>
@@ -101,21 +153,39 @@ export function VerdictHeader({ finalDecision, totalLatencyMs }: VerdictHeaderPr
         )}
 
         {isHumanReview && (
-          <div className="w-full mt-4 p-3 rounded-md bg-amber-500/10 border border-amber-500/20 text-amber-200 text-xs font-sans text-left">
-            <span className="font-semibold block mb-0.5">Analyst Guidance</span>
-            Review the contradiction signals and recruiter domain verification in the sections below to verify candidate safety.
+          <div className="w-full mt-4 p-3 rounded-md bg-amber-500/10 border border-amber-500/20 text-amber-200 text-xs font-sans text-left space-y-1">
+            <span className="font-semibold block">Policy Escalation Notice</span>
+            <p>
+              {finalDecision && (finalDecision.verdict === "CRITICAL" || finalDecision.verdict === "HIGH_RISK")
+                ? `Preliminary agent synthesis flagged ${finalDecision.verdict} (${Math.round(finalDecision.riskScore)}/100 risk), while Decision Policy forced HUMAN_REVIEW due to ${decisionPolicy?.reason || degradationReason || "incomplete checks"}.`
+                : "Review the contradiction signals, missing checks, and recruiter verification details below before proceeding."}
+            </p>
           </div>
         )}
 
-        <div className="flex items-center justify-center gap-8 sm:gap-12 mt-4 pt-4 border-t border-slate-800/80 w-full max-w-md">
+        <div className="flex flex-wrap items-center justify-center gap-6 sm:gap-10 mt-4 pt-4 border-t border-slate-800/80 w-full max-w-lg">
           <div className="flex flex-col items-center">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
-              Risk Score
+              {finalDecision ? "Agent Risk Score" : "Risk Score"}
             </span>
             <div className="font-mono text-2xl font-semibold text-slate-100 tracking-tight">
               {Math.round(riskScore)}<span className="text-sm text-slate-500 font-normal">/100</span>
             </div>
           </div>
+
+          {typeof effectivePolicyRisk === "number" && (
+            <>
+              <div className="h-8 w-px bg-slate-800" />
+              <div className="flex flex-col items-center">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                  Policy Risk Score
+                </span>
+                <div className="font-mono text-2xl font-semibold text-slate-100 tracking-tight">
+                  {Math.round(effectivePolicyRisk)}<span className="text-sm text-slate-500 font-normal">/100</span>
+                </div>
+              </div>
+            </>
+          )}
 
           <div className="h-8 w-px bg-slate-800" />
 

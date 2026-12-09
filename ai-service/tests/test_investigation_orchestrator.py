@@ -409,7 +409,7 @@ async def test_final_decision_agent_empty_contradictions_not_partial(mock_call):
 
 @pytest.mark.asyncio
 @patch('app.agents.final_decision_agent.call_llm_json')
-async def test_final_decision_agent_missing_recommendations_demotes_to_partial(mock_call):
+async def test_final_decision_agent_populates_missing_recommendations_from_rules(mock_call):
     output = FinalDecisionOutput(
         verdict="SAFE",
         riskScore=10.0,
@@ -421,8 +421,9 @@ async def test_final_decision_agent_missing_recommendations_demotes_to_partial(m
     )
     mock_call.return_value = LLMExecutionResult(status="COMPLETE", output=output)
     res = await run_final_decision_agent(InvestigationInput(jobText="test"), _mock_success_bundle())
-    assert res.status == "PARTIAL"
-    assert "missing_recommendations" in res.degradationReason
+    assert res.status == "COMPLETE"
+    assert len(res.output.recommendations) > 0
+    assert len(res.output.evidence) >= 1
 
 
 @pytest.mark.asyncio

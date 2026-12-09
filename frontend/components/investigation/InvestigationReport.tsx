@@ -17,9 +17,11 @@ interface InvestigationReportProps {
   onReset?: () => void;
 }
 
+const TERMINAL_STATES = new Set(["COMPLETED", "PARTIAL", "DEGRADED", "FAILED"]);
+
 export function InvestigationReport({ trace, onReset }: InvestigationReportProps) {
-  // If the investigation is still running or preparing
-  if (trace.state !== "COMPLETED" && trace.state !== "FAILED") {
+  // Show live progress checklist only while the investigation is actively running
+  if (!TERMINAL_STATES.has(trace.state)) {
     const isContentDone = Boolean(trace.contentFindings);
     const isRecruiterDone = Boolean(trace.recruiterFindings);
     const isThreatDone = Boolean(trace.threatFindings);
@@ -142,6 +144,10 @@ export function InvestigationReport({ trace, onReset }: InvestigationReportProps
       {/* 1. Verdict */}
       <VerdictHeader 
         finalDecision={trace.finalDecision} 
+        decisionPolicy={trace.decisionPolicy}
+        traceState={trace.state}
+        degradationReason={trace.degradationReason}
+        policyRiskScore={trace.evaluation?.overall_risk?.score}
         totalLatencyMs={trace.totalLatencyMs} 
       />
 
@@ -160,6 +166,8 @@ export function InvestigationReport({ trace, onReset }: InvestigationReportProps
       <RiskBreakdownSection 
         evaluation={trace.evaluation} 
         finalDecision={trace.finalDecision}
+        decisionPolicy={trace.decisionPolicy}
+        traceState={trace.state}
       />
 
       {/* 5. Job Details */}

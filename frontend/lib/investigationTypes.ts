@@ -6,6 +6,8 @@ export type InvestigationState =
   | "CONTRADICTION_ANALYSIS"
   | "FINAL_DECISION"
   | "COMPLETED"
+  | "PARTIAL"
+  | "DEGRADED"
   | "FAILED";
 
 export interface DecisionPolicyResult {

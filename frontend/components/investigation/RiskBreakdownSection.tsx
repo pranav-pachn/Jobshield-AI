@@ -1,13 +1,15 @@
 "use client";
 
-import { BetterEvaluation, FinalDecisionOutput } from "@/lib/investigationTypes";
+import { BetterEvaluation, DecisionPolicyResult, FinalDecisionOutput, InvestigationState } from "@/lib/investigationTypes";
 
 interface RiskBreakdownSectionProps {
   evaluation?: BetterEvaluation;
   finalDecision?: FinalDecisionOutput;
+  decisionPolicy?: DecisionPolicyResult;
+  traceState?: InvestigationState;
 }
 
-export function RiskBreakdownSection({ evaluation, finalDecision }: RiskBreakdownSectionProps) {
+export function RiskBreakdownSection({ evaluation, finalDecision, decisionPolicy, traceState }: RiskBreakdownSectionProps) {
   if (!evaluation && !finalDecision) {
     return null;
   }
@@ -104,9 +106,22 @@ export function RiskBreakdownSection({ evaluation, finalDecision }: RiskBreakdow
         <div className="p-5 rounded-lg bg-surface-elevated border border-slate-800/80 flex flex-col justify-between gap-4">
           <div className="space-y-3">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 text-xs">
-              <span className="text-slate-400 font-sans">Evaluated Risk</span>
+              <span className="text-slate-400 font-sans">System Policy Decision</span>
               <span className="font-mono font-medium text-slate-200">
-                {typeof overallScore === "number" ? `${Math.round(overallScore)} / 100` : "Not available"}
+                {decisionPolicy?.decision ?? "Not available"}
+                {traceState && traceState !== "COMPLETED" ? ` (${traceState})` : ""}
+              </span>
+            </div>
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 text-xs">
+              <span className="text-slate-400 font-sans">Policy Composite Risk</span>
+              <span className="font-mono font-medium text-slate-200">
+                {typeof evaluation?.overall_risk?.score === "number" ? `${Math.round(evaluation.overall_risk.score)} / 100` : "Not available"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 text-xs">
+              <span className="text-slate-400 font-sans">Preliminary Agent Assessment</span>
+              <span className="font-mono font-medium text-slate-200">
+                {typeof overallScore === "number" ? `${finalDecision?.verdict ?? ""} (${Math.round(overallScore)} / 100)` : "Not available"}
               </span>
             </div>
             <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 text-xs">
